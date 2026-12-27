@@ -1,3 +1,5 @@
+import sys
+import bootstrap
 import os
 import json
 import time
@@ -130,10 +132,11 @@ def load_config():
 
 def save_config_file(data):
     try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f: json.dump(data, f, indent=2, ensure_ascii=False)
+        bootstrap.atomic_save(CONFIG_FILE, data)
         logger.info("配置文件已更新并保存")
     except Exception as e:
         logger.error(f"保存配置文件失败: {e}")
+        raise
 
 def hash_password(password):
     return generate_password_hash(password)
@@ -501,7 +504,7 @@ def fetch_master_instances(config):
     response = requests.get(
         f"{base_url}/api/v1/instances",
         headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-        timeout=15,
+        timeout=15, allow_redirects=False,
     )
     if response.status_code != 200:
         raise RuntimeError(f"主控机 API 请求失败：HTTP {response.status_code}")
@@ -844,6 +847,11 @@ def send_notifications(config):
     except Exception as e: logger.error(f"构建定时简报时出错: {e}")
 
 # ===================== 路由与控制 API =====================
+@app.get('/healthz')
+def health():
+    return jsonify(ok=True, protocol=1)
+
+
 @app.route('/')
 def index(): return render_template('index.html')
 
@@ -891,6 +899,18 @@ def handle_config():
     if request.method == 'POST':
         if not session.get('logged_in'): return jsonify({"status": "error"}), 401
         new_c = request.get_json(silent=True) or {}
+        old = load_config()
+        new_c.pop("key_configured", None)
+        if "monitor_only" in new_c and not isinstance(new_c["monitor_only"], bool):
+            return jsonify(status="error"), 400
+        if old.get("monitor_only", True) and new_c.get("monitor_only") is False:
+            if new_c.pop("confirm_control", None) is not True:
+                return jsonify(status="error", message="请确认自动托管策略"), 400
+        new_c.setdefault("monitor_only", old.get("monitor_only", False))
+        if old.get("master_api_key") and not new_c.get("master_api_key"):
+            new_c["master_api_key"] = old["master_api_key"]
+            new_c["master_api_url"] = old["master_api_url"]
+        new_c.pop("admin_password_hash", None)
         if new_c.get('admin_password'):
             new_c['admin_password_hash'] = hash_password(new_c['admin_password'])
             del new_c['admin_password']
@@ -900,7 +920,11 @@ def handle_config():
         save_config_file(new_c)
         return jsonify({"status": "success"})
     if not session.get('logged_in'): return jsonify({})
-    return jsonify(load_config())
+    config = load_config()
+    config["key_configured"] = bool(config.pop("master_api_key", ""))
+    config.pop("admin_password_hash", None)
+    config.pop("admin_password", None)
+    return jsonify(config)
 
 @app.route('/api/run_now', methods=['POST'])
 def manual_run():
@@ -1108,6 +1132,7 @@ def run_monitor_task():
     logger.info(">>> 开始周期性并发巡检...")
     config = load_config()
     if not config: return
+    observe = config.get('monitor_only', False)
     SERVERS = config.get("servers", [])
     if not SERVERS:
         logger.info("未配置任何服务器实例，跳过巡检")
@@ -1161,7 +1186,7 @@ def run_monitor_task():
     def process_single_server(s):
         name, ip = s['name'], s['ip']
         server_qb = s.get('qb_config') or QB_CONF
-        is_unmanaged = s.get('unmanaged', False)
+        is_unmanaged = observe or s.get('unmanaged', False)
         up, dl = None, None
         traffic_valid = False
 
@@ -1302,7 +1327,13 @@ def run_monitor_task():
 
     # 3. Vertex RSS 规则联动
     target_rss_ids = config.get("rss_ids", [])
-    if target_rss_ids and config.get("vertex_config", {}).get("use_api_update", True):
+    def available(server):
+        sid = server.get("master_server_id")
+        item = master_by_id.get(str(sid)) if sid else master_by_ip.get(server.get("ip"))
+        return item and item.get("status_available") is True and "throttled" in item
+
+    complete = all(available(s) for s in SERVERS) and not any(f.exception() for f in futures)
+    if not observe and complete and target_rss_ids and config.get("vertex_config", {}).get("use_api_update", True):
         all_rules = vertex.list_rss_rules()
         need_restart = False
         if all_rules:
@@ -1326,6 +1357,10 @@ def run_monitor_task():
     logger.info("<<< 并发巡检检测完成")
 
 # ===================== 调度器配置 =====================
+if __name__ == "__main__" and sys.argv[1:] == ["bootstrap"]:
+    sys.exit(bootstrap.main(CONFIG_FILE, sys.stdin, fetch_master_instances,
+                            EnhancedVertexClient, verify_password))
+
 scheduler = BackgroundScheduler()
 scheduler.add_job(run_monitor_task, 'interval', minutes=5, id='monitor_job')
 scheduler.add_job(cleanup_old_data, 'cron', hour=3, minute=30, id='db_cleanup_job') # 每天凌晨 03:30 自动修剪归档

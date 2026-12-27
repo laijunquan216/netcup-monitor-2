@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  IMAGE_NAME: agonie0v0/netcup-monitor
+  IMAGE_NAME: laijunquan216/netcup-monitor-2
 
 jobs:
   build-and-push:

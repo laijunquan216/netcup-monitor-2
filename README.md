@@ -5,7 +5,7 @@
   **专为 Netcup RS/VPS 打造的智能化流量监控与自动化流控面板**
 
   <p>
-    <img src="https://img.shields.io/badge/Docker-ghcr.io%2Fagonie0v0%2Fnetcup--monitor-blue?logo=docker" alt="Docker Image">
+    <img src="https://img.shields.io/badge/Docker-ghcr.io%2Flaijunquan216%2Fnetcup--monitor--2-blue?logo=docker" alt="Docker Image">
     <img src="https://img.shields.io/badge/Python-3.9+-yellow?logo=python" alt="Python">
     <img src="https://img.shields.io/badge/License-MIT-green" alt="License">
   </p>
@@ -25,7 +25,7 @@
 
 **Netcup Monitor Pro** 解决了 Netcup 用户最大的痛点：**限速（Throttling）后的自动化处理,保证服务器以最快的速度恢复高速状态**。
 
-不同于普通的监控脚本，本项目通过对接 Netcup 官方全新 **SCP REST API**（基于 Keycloak OAuth2/OIDC 认证）精准识别服务器状态。当检测到限速时，它能自动指挥 **qBittorrent** 和 **Vertex** 进行精细化的流量规避，保证服务器快速恢复高速状态，并在限速解除后自动恢复生产，实现真正的“无人值守”。
+不同于普通的监控脚本，本项目通过对接 VPS- 主控机的实例 API精准识别服务器状态。当检测到限速时，它能自动指挥 **qBittorrent** 和 **Vertex** 进行精细化的流量规避，保证服务器快速恢复高速状态，并在限速解除后自动恢复生产，实现真正的“无人值守”。
 
 <h2 id="features">✨ 功能特性</h2>
 
@@ -91,7 +91,7 @@ version: '3.8'
 
 services:
   netcup-monitor:
-    image: ghcr.io/agonie0v0/netcup-monitor:latest
+    image: ghcr.io/laijunquan216/netcup-monitor-2:latest
     container_name: netcup-monitor
     restart: unless-stopped
     # 端口映射 (宿主机端口:容器端口)
@@ -103,7 +103,7 @@ services:
       # 宿主机时间同步
       - /etc/localtime:/etc/localtime:ro
       # (可选) 若需自动重启 Vertex 容器，必须挂载此 Socket
-      - /var/run/docker.sock:/var/run/docker.sock
+      # - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - TZ=Asia/Shanghai
 ~~~
@@ -148,12 +148,13 @@ docker compose up -d --force-recreate
     * **容器名**：如果 Vertex 和本服务在同一台机器，填写 Vertex 的容器名（如 `vertex`）可实现自动重启。
     * **监控 RSS ID**：在 Vertex 规则列表中找到需要动态管理的规则 ID（如 `4c145005`），多个 ID 用逗号分隔。
 
-### 2. Netcup SCP 账号 (核心)
-在“SCP 账号”标签页添加账号。
-* **Customer ID**：Netcup 客户号（数字）。
-* **Password**：登录 SCP 面板的密码。
+### 2. 主控机对接
 
-> 🔒 **安全提示**：密码仅保存在本地 `data/config.json` 中，通过 Docker 隔离，不会上传第三方。
+推荐在 VPS- 的服务器详情中选择「限速面板 → 一键安装并注入密钥」。新实例默认仅监控，登录密码默认与本次 Vertex 密码相同。手工部署请先修改默认密码，再填写主控 HTTPS 地址和有权导入 PT 配置的手动密钥。
+
+自动部署使用专属的只读状态密钥。PT 信息由主控经 SSH 标准输入传递，不需要给长期密钥开放 PT 密码查询。需要重新同步时在 VPS- 操作。容器中的 `python app.py bootstrap` 供主控在停止服务时调用，协议版本 1，支持 install、deploy、inject、sync 和只读 check。写入前校验目标，保留已有管理员密码、通知、分类及 RSS 设置。多实例配置不会被自动接管。健康端点 `/healthz` 不返回密钥。
+
+仅监控会禁止写入 qB 及 Vertex RSS。启用自动托管前务必检查 HR 和保留分类，其余分类在限速时可能被连同文件删除。
 
 ### 3. 策略管理
 * **保留分类 (Keep Categories)**：填写分类名，如 `Keep, FRD`。这些分类下的种子在限速时只会暂停，不会被删除。

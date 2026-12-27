@@ -1,5 +1,5 @@
 # 使用官方轻量级 Python 镜像
-FROM python:3.9-slim
+FROM python:3.12-slim-bookworm
 
 # 设置工作目录
 WORKDIR /app
@@ -27,6 +27,7 @@ RUN mkdir -p /app/data
 
 # 暴露端口
 EXPOSE 5000
+HEALTHCHECK --interval=15s --timeout=4s --start-period=10s --retries=4 CMD curl -fsS http://127.0.0.1:5000/healthz || exit 1
 
 # 启动应用
 CMD ["python", "app.py"]

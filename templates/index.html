@@ -240,6 +240,10 @@
                         <button class="btn btn-sm btn-primary" onclick="addServerRow()"><i class="bi bi-plus-lg"></i> 添加实例</button>
                     </div>
                 </div>
+                <div class="p-3 bg-light border-bottom">
+                    <label><input id="monitorOnly" type="checkbox" class="form-check-input"> 仅监控（禁止 qB 流控和 Vertex RSS 修改）</label>
+                    <div class="small text-secondary">开启自动托管前请配置 HR 和保留分类。限速时其他分类的种子和文件会被删除。</div>
+                </div>
                 <div class="config-header">
                     <div class="cfg-name">名称</div>
                     <div class="cfg-ip">IP地址</div>
@@ -601,7 +605,7 @@
         fetch('/api/config').then(r=>r.json()).then(d => {
             config = d;
             renderForms();
-            if (config.master_api_url && config.master_api_key) {
+            if (config.master_api_url && (config.master_api_key || config.key_configured)) {
                 // 页面刷新只恢复本地配置，不重复请求主控机或覆盖用户手动修改的实例配置。
                 const resultBox = document.getElementById('masterApiResult');
                 if (resultBox) resultBox.innerText = '主控机连接信息已保存。页面刷新不会自动重新导入；需要同步时请手动点击“连接并自动导入 PT 配置”。';
@@ -783,6 +787,8 @@
     }
 
     function renderForms() {
+        document.getElementById('monitorOnly').checked = config.monitor_only ?? !config.servers?.length;
+        if (config.key_configured) document.getElementById('master_api_key').placeholder = "已配置，留空保持。专属密钥请从 VPS 主控同步 PT 配置";
         document.getElementById('qb_user').value = config.qb_config?.user||''; document.getElementById('qb_pass').value = config.qb_config?.password||''; document.getElementById('qb_port').value = config.qb_config?.port||''; 
         document.getElementById('vt_url').value = config.vertex_config?.api_url||''; document.getElementById('vt_user').value = config.vertex_config?.api_user||''; document.getElementById('vt_pass').value = config.vertex_config?.api_password||''; document.getElementById('vt_container').value = config.vertex_config?.container_name||'vertex';
         document.getElementById('master_api_url').value = config.master_api_url || ''; document.getElementById('master_api_key').value = config.master_api_key || '';
@@ -824,6 +830,12 @@ ${masterInstances.map(x => '<option value="'+escapeHtml(x.id)+'" '+(String(s.mas
         if(!isLoggedIn)return Promise.resolve(null); 
         const cleanSplit = (str) => str.replace(/，/g, ',').split(',').map(s=>s.trim()).filter(x=>x);
 
+        const observe = document.getElementById("monitorOnly").checked;
+        if (!observe && config.monitor_only !== false) {
+            if (!confirm("确认启用自动托管？限速时将删除未保留且非 HR 分类的种子及文件，并可能修改 RSS。")) return Promise.resolve({status:"cancelled"});
+            config.confirm_control = true;
+        }
+        config.monitor_only = observe;
         config.master_api_url=document.getElementById('master_api_url').value.trim();
         config.master_api_key=document.getElementById('master_api_key').value.trim();
         delete config.scp_config; delete config.soap_config;
