@@ -147,7 +147,7 @@
                 <span class="badge bg-primary-subtle text-primary border border-primary-subtle fs-6 fw-normal px-2 ms-2">v1.2.0</span>
             </div>
             <div class="text-secondary small mt-1">
-                最近巡检: <span id="lastUpdated" class="font-mono text-dark fw-bold">-</span>
+                最近巡检: <span id="lastUpdated" class="font-mono text-dark fw-bold">等待首次巡检</span> <span id="inspectionHint"></span>
             </div>
         </div>
         
@@ -499,11 +499,18 @@
     }
     function toggleIPs() { showIPs = !showIPs; document.getElementById('btnToggleIP').innerHTML = showIPs ? '<i class="bi bi-eye-slash"></i> 隐藏IP' : '<i class="bi bi-eye"></i> IP'; renderTables(); }
 
+    let inspectionId = null, startupPoll, startupRetries = 0;
     function loadData() {
-        fetch('/api/stats_advanced').then(r => r.json()).then(data => {
+        return fetch('/api/stats_advanced', {cache:'no-store'}).then(r => r.json()).then(data => {
             rawData = data.servers;
             if (data.is_admin !== undefined) isLoggedIn = data.is_admin;
-            document.getElementById('lastUpdated').innerText = data.last_updated;
+            inspectionId = data.inspection_id;
+            clearTimeout(startupPoll);
+            if (data.servers.length && !inspectionId && startupRetries++ < 20)
+                startupPoll = setTimeout(loadData, 2000);
+            document.getElementById('lastUpdated').innerText = data.last_updated || '等待首次巡检';
+            document.getElementById('inspectionHint').textContent = data.inspection_running ? ' · 巡检中…' :
+                (data.last_updated && data.summary.unknown ? ' · 部分状态待确认' : '');
             renderStatusCards(data.summary);
             renderTables();
             if (data.trends) updateCharts(data.trends);
@@ -549,8 +556,8 @@
     }
 
     function renderStatusCards(s) {
-        const c = (k,l,v,cl) => `<div class="stat-box ${currentFilter===k?'active':''}" onclick="currentFilter='${k}';renderTables();renderStatusCards({total:${s.total},high:${s.high},low:${s.low},offline:${s.offline}})"><div class="stat-num ${cl}">${v}</div><div class="stat-label">${l}</div></div>`;
-        document.getElementById('statusSummary').innerHTML = c('all','总数',s.total,'text-primary') + c('high','正常',s.high,'text-success') + c('low','限速',s.low,'text-danger') + c('offline','离线',s.offline,'text-secondary');
+        const c = (k,l,v,cl) => `<div class="stat-box ${currentFilter===k?'active':''}" onclick="currentFilter='${k}';renderTables();renderStatusCards({total:${s.total},high:${s.high},low:${s.low},unknown:${s.unknown}})"><div class="stat-num ${cl}">${v}</div><div class="stat-label">${l}</div></div>`;
+        document.getElementById('statusSummary').innerHTML = c('all','总数',s.total,'text-primary') + c('high','正常',s.high,'text-success') + c('low','限速',s.low,'text-danger') + c('unknown','待确认',s.unknown,'text-secondary');
     }
 
     function renderTables() {
@@ -561,7 +568,7 @@
 
         filtered.forEach(s => {
             let cls = s.status === 'high' ? 'bg-success-subtle' : (s.status === 'low' ? 'bg-danger-subtle' : 'bg-gray-subtle');
-            let txt = s.status === 'high' ? '正常运行' : (s.status === 'low' ? '限速中' : '离线');
+            let txt = s.status === 'high' ? '正常运行' : (s.status === 'low' ? '限速中' : (s.pending ? '等待首次巡检' : '状态未知'));
             let badge = `<span class="badge-status ${cls}"><span class="dot"></span>${txt}</span>`;
             let nameCol = `<div class="fw-bold text-dark">${s.name}</div>${(isLoggedIn && showIPs && s.ip)?`<div class="small text-secondary font-mono">${s.ip}</div>`:''}`;
 
@@ -583,7 +590,7 @@
             hBody.innerHTML += `<tr>
                 <td>${nameCol}</td>
                 <td>${badge}</td>
-                <td data-val="${s.health.current_duration}"><span class="metric-main font-mono fw-bold">${fmtDur(s.health.current_duration)}</span></td>
+                <td data-val="${s.health.current_duration}"><span class="metric-main font-mono fw-bold">${s.status === 'unknown' ? '—' : fmtDur(s.health.current_duration)}</span></td>
                 <td data-val="${s.health.today_throttled}" class="${s.health.today_throttled>0?'text-danger fw-bold':''} font-mono">${fmtDur(s.health.today_throttled)}</td>
                 <td data-val="${s.health.avg_daily_throttled}" class="text-secondary font-mono">${fmtDur(s.health.avg_daily_throttled)}</td>
             </tr>`;
@@ -870,7 +877,21 @@ ${masterInstances.map(x => '<option value="'+escapeHtml(x.id)+'" '+(String(s.mas
             });
     }
     
-    function triggerRun() { fetch('/api/run_now', {method:'POST'}).then(()=>showToast('已触发后台巡检')); }
+    async function triggerRun() {
+        const before = inspectionId;
+        try {
+            const res = await fetch('/api/run_now', {method:'POST'});
+            if (!res.ok || (await res.json()).status !== 'ok') throw Error();
+            showToast('已请求巡检');
+            for (let i = 0; i < 15; i++) {
+                await new Promise(resolve => setTimeout(resolve, 2000));
+                await loadData();
+                if (before !== inspectionId) break;
+            }
+        } catch {
+            showToast('巡检请求或刷新失败，请检查登录状态和运行日志', 'error');
+        }
+    }
     
     function importMasterPtConfigs(ptInstances) {
         const byId = new Map((ptInstances || []).map(x => [String(x.id), x]));

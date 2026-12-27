@@ -5,6 +5,8 @@ import json
 import time
 import math
 import sqlite3
+import threading
+from contextlib import closing
 import logging
 import requests
 import datetime
@@ -65,6 +67,9 @@ def init_db():
                  (id INTEGER PRIMARY KEY AUTOINCREMENT,
                   server_name TEXT, start_time REAL, end_time REAL, state TEXT, duration REAL)''')
     
+    c.execute("""CREATE TABLE IF NOT EXISTS latest_inspection (
+        id INTEGER PRIMARY KEY CHECK(id=1), finished REAL NOT NULL, states TEXT NOT NULL)""")
+
     # 兼容历史数据库：如果缺少网卡流量字段则自动添加
     try:
         c.execute("ALTER TABLE traffic_log ADD COLUMN netcup_rx_mib REAL DEFAULT 0")
@@ -348,7 +353,7 @@ def log_to_db(name, state, up_total=None, dl_total=None, netcup_rx_mib=0.0, netc
         if conn:
             conn.rollback()
         logger.error(f"数据库写入错误: {e}")
-        return False, None
+        return None, None
     finally:
         if conn:
             conn.close()
@@ -918,6 +923,8 @@ def handle_config():
             old = load_config()
             if 'admin_password_hash' in old: new_c['admin_password_hash'] = old['admin_password_hash']
         save_config_file(new_c)
+        if not old.get("servers") and new_c.get("servers"):
+            schedule_first_inspection()
         return jsonify({"status": "success"})
     if not session.get('logged_in'): return jsonify({})
     config = load_config()
@@ -930,7 +937,8 @@ def handle_config():
 def manual_run():
     if not session.get('logged_in'): return jsonify({"status": "error"}), 401
     logger.info(f"用户触发手动刷新 (IP: {request.remote_addr})")
-    scheduler.get_job('monitor_job').modify(next_run_time=datetime.datetime.now())
+    if not inspection_lock.locked():
+        scheduler.get_job('monitor_job').modify(next_run_time=datetime.datetime.now())
     return jsonify({"status": "ok"})
 
 @app.route('/api/logs')
@@ -964,7 +972,11 @@ def get_stats_advanced():
     conn = sqlite3.connect(DB_FILE)
     is_admin = session.get('logged_in', False)
     res = []
-    summ = {'total': 0, 'high': 0, 'low': 0, 'offline': 0}
+    summ = {'total': 0, 'high': 0, 'low': 0, 'unknown': 0, 'offline': 0}
+    recent = conn.execute("SELECT finished, states FROM latest_inspection WHERE id=1").fetchone()
+    finished = recent[0] if recent else None
+    states = json.loads(recent[1]) if recent else {}
+    running = inspection_lock.locked()
     
     for s in servers:
         n = s['name']
@@ -972,11 +984,14 @@ def get_stats_advanced():
         st, dur, t_day, t_avg = calculate_health(conn, n)
         
         summ['total'] += 1
-        if st == 'unknown': summ['offline'] += 1
-        else: summ[st] += 1
+        # Health history can contain an older open event even after a failed poll.
+        key = inspection_key(s)
+        if states.get(key) != st or st not in ('high', 'low'):
+            st, dur = 'unknown', 0
+        summ[st] += 1
         
         obj = {
-            'name': n, 'status': st,
+            'name': n, 'status': st, 'pending': key not in states,
             'traffic': {
                 'qb_current_up': c_u, 'qb_current_dl': c_d,
                 'up_today': u_d, 'dl_today': d_d,
@@ -996,7 +1011,9 @@ def get_stats_advanced():
         'servers': res, 
         'summary': summ, 
         'is_admin': is_admin, 
-        'last_updated': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'last_updated': datetime.datetime.fromtimestamp(finished).strftime('%Y-%m-%d %H:%M:%S') if finished else None,
+        'inspection_running': running,
+        'inspection_id': finished,
         'trends': {'dates': trend_dates, 'data': trends}
     })
 
@@ -1128,15 +1145,38 @@ def test_notify():
     return jsonify({"status": "success", "message": "测试通知已派发，请检查接收渠道"})
 
 # ===================== 并发主监控巡检引擎 =====================
-def run_monitor_task():
-    logger.info(">>> 开始周期性并发巡检...")
-    config = load_config()
-    if not config: return
-    observe = config.get('monitor_only', False)
-    SERVERS = config.get("servers", [])
-    if not SERVERS:
-        logger.info("未配置任何服务器实例，跳过巡检")
+inspection_lock = threading.Lock()
+
+
+def inspection_key(server):
+    return json.dumps([server.get('name'), server.get('ip'), str(server.get('master_server_id') or '')])
+
+
+def run_monitor_task(initial=False):
+    if not inspection_lock.acquire(blocking=False):
         return
+    try:
+        config = load_config()
+        servers = config.get('servers') or []
+        if not servers:
+            logger.info("未配置任何服务器实例，跳过巡检")
+            return
+        # A missing/expired binding is unknown, never an offline signal.
+        states = {inspection_key(s): 'unknown' for s in servers}
+        try:
+            _inspect(config, states, initial)
+        finally:
+            with closing(sqlite3.connect(DB_FILE)) as db, db:
+                db.execute("INSERT OR REPLACE INTO latest_inspection VALUES(1,?,?)",
+                           (time.time(), json.dumps(states)))
+    finally:
+        inspection_lock.release()
+
+
+def _inspect(config, states, initial):
+    logger.info(">>> 开始首次只读巡检..." if initial else ">>> 开始周期性并发巡检...")
+    observe = initial or config.get('monitor_only', False)
+    SERVERS = config.get("servers", [])
         
     KEEP_CATS = config.get("keep_categories", [])
     HR_CONFIG = config.get("hr_config", {})
@@ -1229,6 +1269,8 @@ def run_monitor_task():
         state_changed, old_state = log_to_db(
             name, state, up, dl, nc_rx, nc_tx, traffic_valid=traffic_valid
         )
+        if state_changed is not None:
+            states[inspection_key(s)] = state
         if not traffic_valid:
             logger.info(f"[{name}] 本轮仅更新限速状态，未写入流量采样")
         
@@ -1316,14 +1358,16 @@ def run_monitor_task():
                     except Exception: pass
 
         # 状态突变时立即派发即时事件告警
-        if state_changed:
+        if state_changed and not initial:
             send_instant_event_alert(config, name, old_state, state, "\n".join(action_summary))
 
     # 并发执行
     max_workers = min(10, len(SERVERS))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [executor.submit(process_single_server, s) for s in SERVERS]
-        concurrent.futures.wait(futures)
+        for future in concurrent.futures.as_completed(futures):
+            if future.exception():
+                logger.error("实例巡检异常：%s", type(future.exception()).__name__)
 
     # 3. Vertex RSS 规则联动
     target_rss_ids = config.get("rss_ids", [])
@@ -1353,7 +1397,8 @@ def run_monitor_task():
         else: logger.warning("无法获取 RSS 规则列表")
         if need_restart: vertex.restart_container()
     
-    send_notifications(config)
+    if not initial:
+        send_notifications(config)
     logger.info("<<< 并发巡检检测完成")
 
 # ===================== 调度器配置 =====================
@@ -1361,9 +1406,17 @@ if __name__ == "__main__" and sys.argv[1:] == ["bootstrap"]:
     sys.exit(bootstrap.main(CONFIG_FILE, sys.stdin, fetch_master_instances,
                             EnhancedVertexClient, verify_password))
 
+def schedule_first_inspection():
+    # Extra startup run must never trigger torrent actions, RSS edits or alerts.
+    scheduler.add_job(run_monitor_task, 'date', kwargs={'initial': True},
+                      id='first_inspection', replace_existing=True, misfire_grace_time=None)
+
+
 scheduler = BackgroundScheduler()
 scheduler.add_job(run_monitor_task, 'interval', minutes=5, id='monitor_job')
 scheduler.add_job(cleanup_old_data, 'cron', hour=3, minute=30, id='db_cleanup_job') # 每天凌晨 03:30 自动修剪归档
+if load_config().get('servers'):
+    schedule_first_inspection()
 scheduler.start()
 
 if __name__ == '__main__':
